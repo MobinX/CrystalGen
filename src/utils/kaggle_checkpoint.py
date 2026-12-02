@@ -28,6 +28,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -82,6 +84,27 @@ def _stage_snapshot(
             shutil.copy2(src, dst)
     _ensure_dataset_metadata(staging, handle, title)
     return staging
+
+
+def _cli_create_version(folder: Path, notes: str, timeout_secs: float = 900.0) -> None:
+    """Push one dataset version via the kaggle CLI in a hard-timed subprocess.
+
+    The in-process ``api.dataset_create_version`` call has no timeout and
+    hung forever on two Phase 1 runs and one Phase 2 run (kernel stuck
+    RUNNING, no versions pushed, ``_busy`` blocked every later save). A
+    fresh process per attempt cannot wedge the caller, and
+    ``subprocess.run(timeout=...)`` kills a stalled HTTP call.
+    """
+    proc = subprocess.run(
+        [sys.executable, "-m", "kaggle", "datasets", "version",
+         "-p", str(folder), "-m", notes],
+        capture_output=True, text=True, timeout=timeout_secs,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"kaggle CLI exited {proc.returncode}\n"
+            f"{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
+        )
 
 
 def _to_cpu(obj: Any) -> Any:
@@ -143,7 +166,27 @@ def upload_to_kaggle_dataset(
             target = str(local_dir)
         notes = version_notes or f"auto update {time.strftime('%Y-%m-%d %H:%M:%S')}"
         if dataset_handle in existing:
-            api.dataset_create_version(target, version_notes=notes)
+            # Hard-bounded CLI push; a second attempt covers transient
+            # failures. No in-process fallback after a timeout: that call
+            # hangs the same way.
+            last_err: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    _cli_create_version(Path(target), notes)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    last_err = exc
+                    logger(f"[kaggle-upload] CLI TIMEOUT (attempt {attempt + 1}/2) "
+                           f"for {dataset_handle}")
+                except Exception as exc:
+                    msg = str(exc)
+                    if "version" in msg.lower() and "exist" in msg.lower():
+                        last_err = None
+                        break
+                    last_err = exc
+                    logger(f"[kaggle-upload] CLI attempt {attempt + 1}/2 failed: {msg}")
+            if last_err is not None:
+                raise last_err
         else:
             api.dataset_create_new(
                 folder=target,
