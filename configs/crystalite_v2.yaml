@@ -60,7 +60,7 @@ env:
 phase1:
   chunk_size: 10000
   max_crystals_first_run: 1000  # prove pipeline, then wait for approval
-  dataset_name: joshrosie/crystalite-v2-embedded
+  dataset_name: mobinchowdhury/crystalite-v2-embedded
   output_dir: /kaggle/working/output/alex_mp_20_embedded
 
 # Phase 2 notebook (train) - FULL training, all params trainable
@@ -74,10 +74,10 @@ phase2:
   log_every: 10
   ckpt_every_secs: 600          # whichever trigger fires first
   ckpt_every_steps: 1000
-  dataset_name: joshrosie/crystalite-v2-checkpoints
+  dataset_name: mobinchowdhury/crystalite-v2-checkpoints
   init_from_crystalite_ckpt: null  # optional backbone init path, weights only
 
 # Kaggle dataset handles used by both notebooks
 kaggle_datasets:
-  embedded_chunks: joshrosie/crystalite-v2-embedded
-  checkpoints: joshrosie/crystalite-v2-checkpoints
+  embedded_chunks: mobinchowdhury/crystalite-v2-embedded
+  checkpoints: mobinchowdhury/crystalite-v2-checkpoints
