@@ -27,17 +27,61 @@ import glob
 import json
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import torch
 
 CKPT_TEMPLATE = "checkpoint_step_{step:06d}.pt"
 CKPT_PATTERN = re.compile(r"^checkpoint_step_(\d+)\.pt$")
 LATEST_NAME = "latest.json"
+DATASET_METADATA_NAME = "dataset-metadata.json"
+
+
+def _ensure_dataset_metadata(folder: Path, handle: str, title: Optional[str]) -> None:
+    """Write ``dataset-metadata.json`` into ``folder`` unless it already exists.
+
+    ``KaggleApi.dataset_create_version`` refuses to run without it, which is
+    how the first Phase 2 kernel run failed to upload checkpoints.
+    """
+    meta_path = folder / DATASET_METADATA_NAME
+    if meta_path.exists():
+        return
+    owner, slug = handle.split("/", 1)
+    meta = {
+        "title": title or slug,
+        "id": handle,
+        "licenses": [{"name": "CC0-1.0"}],
+    }
+    meta_path.write_text(json.dumps(meta, indent=2))
+
+
+def _stage_snapshot(
+    out_dir: Path, files: Sequence[str], handle: str, title: Optional[str]
+) -> Path:
+    """Build a tiny staging dir (hardlinks, falling back to copies) holding
+    only ``files``. Kaggle dataset versions are snapshots, so pushing the
+    whole checkpoint directory would re-upload every past checkpoint on each
+    save (terabytes over a 100k-step run); pushing just the newest file keeps
+    every upload bounded. Older checkpoints stay reachable through previous
+    dataset versions (the version notes record the step)."""
+    staging = Path(tempfile.mkdtemp(prefix="kaggle_ckpt_upload_"))
+    for name in files:
+        src = out_dir / name
+        dst = staging / name
+        if not src.exists():
+            continue
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+    _ensure_dataset_metadata(staging, handle, title)
+    return staging
 
 
 def _to_cpu(obj: Any) -> Any:
@@ -57,13 +101,19 @@ def upload_to_kaggle_dataset(
     dataset_handle: str,
     title: Optional[str] = None,
     logger: Callable[[str], None] = print,
+    snapshot_files: Optional[Sequence[str]] = None,
+    version_notes: Optional[str] = None,
 ) -> bool:
-    """Upload everything new in ``local_dir`` as a new version of a Kaggle Dataset.
+    """Upload a new version of a Kaggle Dataset from ``local_dir``.
 
     Args:
         local_dir: directory whose files make up the dataset version.
         dataset_handle: "<owner>/<dataset-slug>" of the target dataset.
         title: dataset title used only when creating the dataset fresh.
+        snapshot_files: if given, stage (hardlink) only these files from
+            ``local_dir`` and upload that snapshot instead of the whole
+            directory. Missing files are skipped silently.
+        version_notes: free-form notes recorded on the dataset version.
 
     Returns True on success, False on any failure (logged, never raised).
     """
@@ -72,23 +122,35 @@ def upload_to_kaggle_dataset(
     except Exception as exc:  # pragma: no cover - depends on env
         logger(f"[kaggle-upload] kaggle package unavailable ({exc}); keeping local copy only.")
         return False
+    staging: Optional[Path] = None
     try:
         api = KaggleApi()
         api.authenticate()
         owner, slug = dataset_handle.split("/", 1)
-        existing = {f"{d.ref}" for d in api.dataset_list(mine=True)}
-        if dataset_handle in existing:
-            api.dataset_create_version(
-                str(local_dir),
-                version_notes=f"auto update {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        existing_title: Optional[str] = None
+        existing = set()
+        for d in api.dataset_list(mine=True):
+            existing.add(f"{d.ref}")
+            if f"{d.ref}" == dataset_handle:
+                existing_title = getattr(d, "title", None)
+        if snapshot_files is not None:
+            staging = _stage_snapshot(
+                Path(local_dir), snapshot_files, dataset_handle, existing_title or title
             )
+            target = str(staging)
+        else:
+            _ensure_dataset_metadata(Path(local_dir), dataset_handle, existing_title or title)
+            target = str(local_dir)
+        notes = version_notes or f"auto update {time.strftime('%Y-%m-%d %H:%M:%S')}"
+        if dataset_handle in existing:
+            api.dataset_create_version(target, version_notes=notes)
         else:
             api.dataset_create_new(
-                folder=str(local_dir),
+                folder=target,
                 owner_slug=owner,
                 dataset_title=title or slug,
             )
-        logger(f"[kaggle-upload] uploaded {local_dir} -> {dataset_handle}")
+        logger(f"[kaggle-upload] uploaded {target} -> {dataset_handle} ({notes})")
         return True
     except Exception:
         logger(
@@ -96,6 +158,9 @@ def upload_to_kaggle_dataset(
             f"{local_dir} -> {dataset_handle}:\n{traceback.format_exc()}"
         )
         return False
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def save_checkpoint_parallel(
@@ -112,7 +177,9 @@ def save_checkpoint_parallel(
     The payload is deep-copied to CPU on the calling thread (safe against
     later in-place optimizer/model updates), then a background thread writes
     ``checkpoint_step_XXXXXX.pt`` + ``latest.json`` and, if
-    ``dataset_handle`` is given, pushes the directory to the Kaggle Dataset.
+    ``dataset_handle`` is given, pushes the newest checkpoint +
+    ``latest.json`` to the Kaggle Dataset (snapshot upload, so the transfer
+    stays bounded no matter how many checkpoints exist).
 
     Args:
         wait: if True, block until the background save (including upload)
@@ -147,7 +214,13 @@ def save_checkpoint_parallel(
             os.replace(latest_tmp, out_dir / LATEST_NAME)
             logger(f"[ckpt] saved {path.name} (step {step})")
             if dataset_handle:
-                upload_to_kaggle_dataset(out_dir, dataset_handle, logger=logger)
+                upload_to_kaggle_dataset(
+                    out_dir,
+                    dataset_handle,
+                    logger=logger,
+                    snapshot_files=[LATEST_NAME, path.name],
+                    version_notes=f"checkpoint step {step}",
+                )
         except Exception:
             logger(f"[ckpt] save FAILED for step {step}:\n{traceback.format_exc()}")
         finally:
