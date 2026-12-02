@@ -144,6 +144,19 @@ def collate_mp20_tokens(batch):
         "pad_mask": torch.stack([b["pad_mask"] for b in batch], dim=0),  # (B,NMAX)
         "num_atoms": torch.tensor([b["num_atoms"] for b in batch], dtype=torch.long),
     }
+    prop_keys = batch[0].get("_prop_keys", []) if batch else []
+    if prop_keys:
+        columns = []
+        for key in prop_keys:
+            values = []
+            for b in batch:
+                value = b.get(key, float("nan"))
+                try:
+                    values.append(float(value))
+                except (TypeError, ValueError):
+                    values.append(float("nan"))
+            columns.append(values)
+        out["props"] = torch.tensor(columns, dtype=torch.float32).T  # (B, P)
     return out
 
 
@@ -164,10 +177,12 @@ class MP20Tokens(Dataset):
         prop_list: list[str] | None = None,
         split: str = "all",
         nmax: int = NMAX,
+        allow_missing_props: bool = False,
     ):
         self.root = root
         self.augment_translate = augment_translate
         self.prop_list = prop_list or []
+        self.allow_missing_props = bool(allow_missing_props)
         self.split = split
         self.nmax = int(nmax)
         if self.nmax <= 0:
@@ -177,11 +192,38 @@ class MP20Tokens(Dataset):
         split_name = "all" if split is None else split
         self.split_name = split_name
         self.cache_suffix = "" if self.nmax == NMAX else f"_nmax{self.nmax}"
+        self.prop_tag = None
+        if self.prop_list:
+            # Only used to stay compatible with legacy caches whose filename
+            # baked in the property list (e.g. ..._props759fea3d.pt).
+            import hashlib
+
+            self.prop_tag = hashlib.sha1(
+                "|".join(self.prop_list).encode()
+            ).hexdigest()[:8]
         self.raw_csv = os.path.join(root, "raw", f"{split_name}.csv")
-        self.proc_pt = os.path.join(
-            root, "processed", f"mp20_tokens_{split_name}{self.cache_suffix}.pt"
-        )
         os.makedirs(os.path.dirname(self.raw_csv), exist_ok=True)
+
+        # Structure tokens (A0/F1/Y1/pad_mask) do not depend on prop_list: the
+        # property list only attaches scalar columns to each item. The canonical
+        # cache is therefore property-independent and is reused unchanged when
+        # properties are added or removed; the requested subset is selected at
+        # load time via item["_prop_keys"].
+        base_name = f"mp20_tokens_{split_name}{self.cache_suffix}"
+        self.proc_pt = os.path.join(root, "processed", f"{base_name}.pt")
+        legacy_proc_pt = (
+            os.path.join(root, "processed", f"{base_name}_props{self.prop_tag}.pt")
+            if self.prop_tag
+            else None
+        )
+        if (
+            not force_reprocess
+            and not os.path.exists(self.proc_pt)
+            and legacy_proc_pt
+            and os.path.exists(legacy_proc_pt)
+        ):
+            # Exact legacy property-tagged cache for this prop_list: use as-is.
+            self.proc_pt = legacy_proc_pt
         os.makedirs(os.path.dirname(self.proc_pt), exist_ok=True)
 
         if force_reprocess or (not os.path.exists(self.proc_pt)):
@@ -190,6 +232,16 @@ class MP20Tokens(Dataset):
 
         # MP20 token cache is a trusted local artifact; disable weights_only to allow full pickle.
         self.items = torch.load(self.proc_pt, weights_only=False)
+        if self.prop_list:
+            sample = self.items[0] if self.items else {}
+            missing_props = [k for k in self.prop_list if k not in sample]
+            if missing_props:
+                raise ValueError(
+                    f"Token cache {self.proc_pt} lacks requested properties "
+                    f"{missing_props}; delete it to force a rebuild from CSV."
+                )
+            for item in self.items:
+                item["_prop_keys"] = list(self.prop_list)
 
     def _download_if_needed(self):
         if os.path.exists(self.raw_csv):
@@ -208,34 +260,121 @@ class MP20Tokens(Dataset):
             local_dir=self.root,
         )
 
+    def _numeric_csv_columns(self):
+        """All numeric CSV columns, so the raw cache carries every property."""
+        if not os.path.exists(self.raw_csv):
+            return list(self.prop_list)
+        import pandas as pd
+
+        df = pd.read_csv(self.raw_csv)
+        columns = [
+            c
+            for c in df.select_dtypes(include=[np.number]).columns
+            if c != "material_id"
+        ]
+        return columns or list(self.prop_list)
+
+    def _attach_missing_props_from_csv(self, cached_data, raw_path):
+        """Fill property columns missing from a raw cache directly from the CSV.
+
+        Structures in the raw cache are keyed by mp_id; properties are plain CSV
+        columns, so adding a property never requires re-running preprocessing.
+        """
+        if not os.path.exists(self.raw_csv):
+            return cached_data, False
+        import pandas as pd
+
+        df = pd.read_csv(self.raw_csv)
+        if "material_id" not in df.columns:
+            return cached_data, False
+        numeric_cols = [
+            c for c in df.select_dtypes(include=[np.number]).columns
+            if c != "material_id"
+        ]
+        if not numeric_cols:
+            return cached_data, False
+        id_to_props = {
+            str(row["material_id"]): {c: row[c] for c in numeric_cols}
+            for row in df[["material_id"] + numeric_cols].to_dict("records")
+        }
+        changed = False
+        for d in cached_data:
+            mp_id = d.get("mp_id", d.get("material_id"))
+            props = id_to_props.get(str(mp_id))
+            if props is None:
+                continue
+            for k, v in props.items():
+                existing = d.get(k)
+                needs_fill = existing is None or (
+                    isinstance(existing, float) and math.isnan(existing)
+                )
+                if needs_fill:
+                    d[k] = v
+                    changed = True
+        if changed:
+            torch.save(cached_data, raw_path)
+        return cached_data, changed
+
     def _process_and_save(self):
-        # Important: if you previously cached raw/all.pt with crystalnn,
-        # delete it to ensure it reprocesses correctly.
+        # Raw (structure) cache is property-independent too: canonical name is
+        # keyed only by split and nmax. Legacy raw caches that baked the
+        # property list into their filename are still reused; any properties
+        # missing from them are attached from the CSV by mp_id instead of
+        # re-running the expensive structure preprocessing.
         raw_cache = os.path.join(
             self.root, "raw", f"{self.split_name}_tokens{self.cache_suffix}.pt"
         )
         cached_data = None
+        raw_path = raw_cache
         if os.path.exists(raw_cache):
             cached_data = torch.load(raw_cache, weights_only=False)
-            if self.prop_list:
-                sample = cached_data[0] if cached_data else {}
-                missing_props = [k for k in self.prop_list if k not in sample]
-                if missing_props:
-                    cached_data = None
+        else:
+            import glob as _glob
+
+            pattern = os.path.join(
+                self.root, "raw", f"{self.split_name}_tokens{self.cache_suffix}*.pt"
+            )
+            legacy_raw = sorted(
+                p for p in _glob.glob(pattern) if os.path.abspath(p) != os.path.abspath(raw_cache)
+            )
+            if legacy_raw:
+                raw_path = legacy_raw[0]
+                cached_data = torch.load(raw_path, weights_only=False)
+        if cached_data is not None:
+            cached_data, _ = self._attach_missing_props_from_csv(cached_data, raw_path)
         if cached_data is None:
             from src.data.preprocessing_utils import preprocess
 
+            # Preprocess with every numeric CSV column so the raw cache can
+            # serve any future property list without a rebuild.
+            prop_columns = self._numeric_csv_columns()
             cached_data = preprocess(
                 self.raw_csv,
                 niggli=True,
                 primitive=False,
                 graph_method="none",  # <-- key: no graphs
-                prop_list=self.prop_list,
+                prop_list=prop_columns,
                 use_space_group=False,
                 # tol=0.1,
                 num_workers=32,
             )
             torch.save(cached_data, raw_cache)
+        if self.prop_list:
+            sample = cached_data[0] if cached_data else {}
+            missing_props = [k for k in self.prop_list if k not in sample]
+            if missing_props:
+                if self.allow_missing_props:
+                    # Property has no column at all (e.g. shear modulus in
+                    # alex_mp20): every sample gets a missing value (NaN),
+                    # which downstream conditioning treats as a null token.
+                    for d in cached_data:
+                        for k in missing_props:
+                            d[k] = float("nan")
+                else:
+                    raise ValueError(
+                        f"Requested properties {missing_props} are not present in "
+                        f"{self.raw_csv} or the raw token cache."
+                    )
 
         items = []
         initial_total = len(cached_data)
@@ -278,9 +417,14 @@ class MP20Tokens(Dataset):
                 }
             )
             if self.prop_list:
-                for k in self.prop_list:
-                    if k in d:
-                        items[-1][k] = d[k]
+                items[-1]["_prop_keys"] = list(self.prop_list)
+            # Copy every property scalar so the cache can serve any future
+            # property list without a rebuild; _prop_keys selects the subset.
+            structural_keys = ("mp_id", "material_id", "cif", "graph_arrays", "spacegroup")
+            for k, v in d.items():
+                if k in structural_keys:
+                    continue
+                items[-1][k] = v
 
         torch.save(items, self.proc_pt)
         self.items = items

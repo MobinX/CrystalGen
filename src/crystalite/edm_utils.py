@@ -74,6 +74,10 @@ def denoise_edm(
     sigma_max: float,
     autocast_dtype: torch.dtype | None = None,
     skip_type_scaling: bool = False,
+    props: torch.Tensor | None = None,
+    unconditional: torch.Tensor | None = None,
+    comp: torch.Tensor | None = None,
+    prop_fourier: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """
     EDM preconditioning for all MP20 variables.
@@ -120,6 +124,10 @@ def denoise_edm(
             pad_mask,
             t_sigma,
             lattice_bias_feats=lat_noisy,
+            props=props,
+            unconditional=unconditional,
+            comp=comp,
+            prop_fourier=prop_fourier,
         )
 
     type_raw = raw["type_logits"]

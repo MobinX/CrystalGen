@@ -1,0 +1,305 @@
+"""Kaggle-friendly checkpointing for Crystalite v2 (Phase 2).
+
+Training on Kaggle T4 notebooks loses /kaggle/working when the 12h session
+ends, so every checkpoint MUST also reach a Kaggle Dataset. This module
+implements the Phase 2 checkpoint rules:
+
+  - Trigger: every ``every_secs`` seconds OR every ``every_steps`` steps,
+    whichever comes first (plus explicit force/finalize saves).
+  - Parallel: the state dict is deep-copied to CPU on the training thread
+    (no race with the optimizer), then ``torch.save`` + ``latest.json`` +
+    Kaggle Dataset upload all run in a background thread. Training does not
+    stop while the upload runs.
+  - Resume: :func:`load_latest_checkpoint` reads ``latest.json`` (or falls
+    back to scanning ``checkpoint_step_*.pt``) so a restarted notebook
+    resumes at step+1 instead of restarting from 0.
+
+The Kaggle upload is best-effort: if the ``kaggle`` package or credentials
+are unavailable (e.g. local dev), the checkpoint still lands in
+``/kaggle/working`` (or any local ``output_dir``) and the failure is logged
+without raising. Upload failures must never kill a training run.
+"""
+
+from __future__ import annotations
+
+import copy
+import glob
+import json
+import os
+import re
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import torch
+
+CKPT_TEMPLATE = "checkpoint_step_{step:06d}.pt"
+CKPT_PATTERN = re.compile(r"^checkpoint_step_(\d+)\.pt$")
+LATEST_NAME = "latest.json"
+
+
+def _to_cpu(obj: Any) -> Any:
+    """Deep-copy a checkpoint payload with every tensor moved to CPU."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, dict):
+        return {k: _to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        converted = [_to_cpu(v) for v in obj]
+        return type(obj)(converted) if isinstance(obj, list) else tuple(converted)
+    return copy.deepcopy(obj)
+
+
+def upload_to_kaggle_dataset(
+    local_dir: str | os.PathLike,
+    dataset_handle: str,
+    title: Optional[str] = None,
+    logger: Callable[[str], None] = print,
+) -> bool:
+    """Upload everything new in ``local_dir`` as a new version of a Kaggle Dataset.
+
+    Args:
+        local_dir: directory whose files make up the dataset version.
+        dataset_handle: "<owner>/<dataset-slug>" of the target dataset.
+        title: dataset title used only when creating the dataset fresh.
+
+    Returns True on success, False on any failure (logged, never raised).
+    """
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi
+    except Exception as exc:  # pragma: no cover - depends on env
+        logger(f"[kaggle-upload] kaggle package unavailable ({exc}); keeping local copy only.")
+        return False
+    try:
+        api = KaggleApi()
+        api.authenticate()
+        owner, slug = dataset_handle.split("/", 1)
+        existing = {f"{d.ref}" for d in api.dataset_list(mine=True)}
+        if dataset_handle in existing:
+            api.dataset_create_version(
+                str(local_dir),
+                version_notes=f"auto update {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            )
+        else:
+            api.dataset_create_new(
+                folder=str(local_dir),
+                owner_slug=owner,
+                dataset_title=title or slug,
+            )
+        logger(f"[kaggle-upload] uploaded {local_dir} -> {dataset_handle}")
+        return True
+    except Exception:
+        logger(
+            "[kaggle-upload] FAILED for "
+            f"{local_dir} -> {dataset_handle}:\n{traceback.format_exc()}"
+        )
+        return False
+
+
+def save_checkpoint_parallel(
+    output_dir: str | os.PathLike,
+    ckpt: dict,
+    step: int,
+    dataset_handle: Optional[str] = None,
+    wait: bool = False,
+    logger: Callable[[str], None] = print,
+    done: Optional[threading.Event] = None,
+) -> Path:
+    """Save ``ckpt`` for ``step`` without blocking training.
+
+    The payload is deep-copied to CPU on the calling thread (safe against
+    later in-place optimizer/model updates), then a background thread writes
+    ``checkpoint_step_XXXXXX.pt`` + ``latest.json`` and, if
+    ``dataset_handle`` is given, pushes the directory to the Kaggle Dataset.
+
+    Args:
+        wait: if True, block until the background save (including upload)
+            finishes. Used by tests and final saves.
+        done: optional event set when the background save completes.
+
+    Returns the local checkpoint path (file may still be writing unless
+    ``wait=True``).
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / CKPT_TEMPLATE.format(step=int(step))
+    payload = _to_cpu(ckpt)
+    meta = {
+        "step": int(step),
+        "file": path.name,
+        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if "epoch" in ckpt:
+        meta["epoch"] = ckpt["epoch"]
+    if "loss" in ckpt and isinstance(ckpt["loss"], (int, float)):
+        meta["loss"] = float(ckpt["loss"])
+    done_event = done if done is not None else threading.Event()
+
+    def _worker() -> None:
+        try:
+            tmp = path.with_suffix(".tmp")
+            torch.save(payload, tmp)
+            os.replace(tmp, path)
+            latest_tmp = out_dir / (LATEST_NAME + ".tmp")
+            latest_tmp.write_text(json.dumps(meta, indent=2))
+            os.replace(latest_tmp, out_dir / LATEST_NAME)
+            logger(f"[ckpt] saved {path.name} (step {step})")
+            if dataset_handle:
+                upload_to_kaggle_dataset(out_dir, dataset_handle, logger=logger)
+        except Exception:
+            logger(f"[ckpt] save FAILED for step {step}:\n{traceback.format_exc()}")
+        finally:
+            done_event.set()
+
+    threading.Thread(target=_worker, name=f"ckpt-save-{step}", daemon=True).start()
+    if wait:
+        done_event.wait()
+    return path
+
+
+def load_latest_checkpoint(
+    output_dir: str | os.PathLike,
+    map_location: str = "cpu",
+    logger: Callable[[str], None] = print,
+) -> tuple[Optional[dict], Optional[dict]]:
+    """Find and load the newest checkpoint in ``output_dir``.
+
+    Prefers the step recorded in ``latest.json``; falls back to the highest
+    numbered ``checkpoint_step_*.pt`` on disk. Returns ``(ckpt, meta)``
+    where meta contains at least ``{"step", "file"}``, or ``(None, None)``
+    when nothing exists yet.
+    """
+    out_dir = Path(output_dir)
+    if not out_dir.exists():
+        return None, None
+
+    meta: Optional[dict] = None
+    latest_path = out_dir / LATEST_NAME
+    if latest_path.exists():
+        try:
+            meta = json.loads(latest_path.read_text())
+        except Exception as exc:
+            logger(f"[ckpt-resume] unreadable {latest_path} ({exc}); scanning files.")
+
+    candidate: Optional[Path] = None
+    if meta and meta.get("file"):
+        maybe = out_dir / str(meta["file"])
+        if maybe.exists():
+            candidate = maybe
+    if candidate is None:
+        best_step = -1
+        for fname in glob.glob(str(out_dir / "checkpoint_step_*.pt")):
+            match = CKPT_PATTERN.match(os.path.basename(fname))
+            if match and int(match.group(1)) > best_step:
+                best_step = int(match.group(1))
+                candidate = Path(fname)
+        if candidate is not None:
+            meta = {"step": best_step, "file": candidate.name}
+
+    if candidate is None:
+        return None, None
+    try:
+        ckpt = torch.load(candidate, map_location=map_location, weights_only=False)
+        logger(f"[ckpt-resume] loaded {candidate.name} (step {meta.get('step')})")
+        return ckpt, meta
+    except Exception:
+        logger(f"[ckpt-resume] FAILED loading {candidate}:\n{traceback.format_exc()}")
+        return None, meta
+
+
+class KaggleCheckpointer:
+    """Trigger-aware wrapper used inside the Notebook 2 training loop.
+
+    Holds the "every 600 s OR every 1000 steps" state so the loop body is a
+    single ``checkpointer.maybe_save(step, extra={...})`` call.
+    """
+
+    def __init__(
+        self,
+        output_dir: str | os.PathLike,
+        build_ckpt: Callable[[int], dict],
+        dataset_handle: Optional[str] = None,
+        every_secs: float = 600.0,
+        every_steps: int = 1000,
+        logger: Callable[[str], None] = print,
+    ) -> None:
+        self.output_dir = Path(output_dir)
+        self.build_ckpt = build_ckpt
+        self.dataset_handle = dataset_handle
+        self.every_secs = float(every_secs)
+        self.every_steps = int(every_steps)
+        self.logger = logger
+        self._last_save_time: Optional[float] = None
+        self._last_save_step = 0
+        self._busy = threading.Event()
+
+    def should_save(self, step: int) -> bool:
+        if self._busy.is_set():
+            return False
+        if self._last_save_time is None:
+            return True
+        if int(step) - self._last_save_step >= self.every_steps > 0:
+            return True
+        return (time.time() - self._last_save_time) >= self.every_secs > 0
+
+    def maybe_save(
+        self,
+        step: int,
+        force: bool = False,
+        wait: bool = False,
+        extra: Optional[dict] = None,
+    ) -> Optional[Path]:
+        """Save if a trigger fired (or ``force``); returns the path or None."""
+        if not force and not self.should_save(step):
+            return None
+        ckpt = self.build_ckpt(int(step))
+        if extra:
+            ckpt.update(extra)
+        return self.save_now(step, ckpt=ckpt, wait=wait)
+
+    def save_now(
+        self,
+        step: int,
+        ckpt: Optional[dict] = None,
+        wait: bool = False,
+    ) -> Path:
+        ckpt = self.build_ckpt(int(step)) if ckpt is None else ckpt
+        if wait:
+            # Synchronous path: still go through the CPU copy for parity.
+            path = save_checkpoint_parallel(
+                self.output_dir,
+                ckpt,
+                step,
+                dataset_handle=self.dataset_handle,
+                wait=True,
+                logger=self.logger,
+            )
+        else:
+            self._busy.set()
+            done = threading.Event()
+
+            def _clear() -> None:
+                self._busy.clear()
+
+            # Wrap the completion event so the guard clears afterwards.
+            path = save_checkpoint_parallel(
+                self.output_dir,
+                ckpt,
+                step,
+                dataset_handle=self.dataset_handle,
+                wait=False,
+                logger=self.logger,
+                done=done,
+            )
+            threading.Thread(
+                target=lambda: (done.wait(), _clear()), daemon=True
+            ).start()
+        self._last_save_time = time.time()
+        self._last_save_step = int(step)
+        return path
+
+    def finalize(self, step: int) -> Path:
+        """Block until the final checkpoint (and its upload) is complete."""
+        return self.save_now(step, wait=True)

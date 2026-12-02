@@ -156,6 +156,9 @@ class SamplingContext:
     sample_dir: Path
     ase_view: Any
     wandb_enabled: bool
+    cond_props_tensor: torch.Tensor | None = None
+    guidance_scale: float = 1.0
+    cond_comp_tensor: torch.Tensor | None = None
 
 
 @dataclass
@@ -296,6 +299,17 @@ def generate_sampling_batch(
                 aa_rho_coords=args.aa_rho_coords,
                 aa_rho_lattice=args.aa_rho_lattice,
                 lattice_repr=args.lattice_repr,
+                props=(
+                    ctx.cond_props_tensor.expand(n_samples, -1).to(device)
+                    if ctx.cond_props_tensor is not None
+                    else None
+                ),
+                guidance_scale=ctx.guidance_scale,
+                comp=(
+                    ctx.cond_comp_tensor.expand(n_samples, -1).to(device)
+                    if ctx.cond_comp_tensor is not None
+                    else None
+                ),
             )
 
             pad_mask_cpu_chunk = pad_mask_chunk.to("cpu")
@@ -416,6 +430,17 @@ def _generate_csp_items_for_indices(
                 aa_rho_coords=args.aa_rho_coords,
                 aa_rho_lattice=args.aa_rho_lattice,
                 lattice_repr=args.lattice_repr,
+                props=(
+                    ctx.cond_props_tensor.expand(n_samples, -1).to(device)
+                    if ctx.cond_props_tensor is not None
+                    else None
+                ),
+                guidance_scale=ctx.guidance_scale,
+                comp=(
+                    ctx.cond_comp_tensor.expand(n_samples, -1).to(device)
+                    if ctx.cond_comp_tensor is not None
+                    else None
+                ),
             )
             pad_mask_cpu = pad_mask_chunk.to("cpu")
             real_mask = ~pad_mask_cpu

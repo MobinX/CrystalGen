@@ -75,6 +75,9 @@ def edm_sampler(
     aa_rho_lattice: float = 0.0,
     aa_rho_types: float = 0.0,
     lattice_repr: str = "y1",
+    props: torch.Tensor | None = None,
+    guidance_scale: float = 1.0,
+    comp: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     device = pad_mask.device
     bsz, nmax = pad_mask.shape
@@ -138,6 +141,42 @@ def edm_sampler(
             scale_steps = scale_steps.clamp(max=aa_frac_max_scale)
         aa_scale_steps[aa_target] = scale_steps
 
+    def _call_denoise(type_n, frac_n, lat_n, sigma_n):
+        """One denoiser evaluation, optionally with classifier-free guidance."""
+        kwargs = dict(
+            model=model,
+            type_noisy=type_n,
+            frac_noisy=frac_n,
+            lat_noisy=lat_n,
+            pad_mask=pad_mask,
+            sigma=sigma_n,
+            sigma_data_type=sigma_data_type,
+            sigma_data_coord=sigma_data_coord,
+            sigma_data_lat=sigma_data_lat,
+            sigma_min=sigma_min,
+            sigma_max=sigma_max,
+            autocast_dtype=autocast_dtype,
+            skip_type_scaling=skip_type_scaling,
+        )
+        if (props is None and comp is None) or abs(guidance_scale - 1.0) < 1e-12:
+            return denoise_edm(**kwargs, props=props, unconditional=None, comp=comp)
+        cond = denoise_edm(
+            **kwargs,
+            props=props,
+            unconditional=torch.zeros(bsz, dtype=torch.bool, device=device),
+            comp=comp,
+        )
+        uncond = denoise_edm(
+            **kwargs,
+            props=props,
+            unconditional=torch.ones(bsz, dtype=torch.bool, device=device),
+            comp=comp,
+        )
+        guided = dict(cond)
+        for field in ("type", "frac", "lat"):
+            guided[field] = torch.lerp(uncond[field], cond[field], guidance_scale)
+        return guided
+
     type_next = type_x * t_steps[0]
     frac_next = frac_x * t_steps[0]
     lat_next = lat_x * t_steps[0]
@@ -170,21 +209,7 @@ def edm_sampler(
             type_hat = fixed_atom_types.to(dtype=type_hat.dtype)
 
         sigma_hat = torch.full((bsz,), float(t_hat), device=device)
-        denoised = denoise_edm(
-            model=model,
-            type_noisy=type_hat,
-            frac_noisy=frac_hat,
-            lat_noisy=lat_hat,
-            pad_mask=pad_mask,
-            sigma=sigma_hat,
-            sigma_data_type=sigma_data_type,
-            sigma_data_coord=sigma_data_coord,
-            sigma_data_lat=sigma_data_lat,
-            sigma_min=sigma_min,
-            sigma_max=sigma_max,
-            autocast_dtype=autocast_dtype,
-            skip_type_scaling=skip_type_scaling,
-        )
+        denoised = _call_denoise(type_hat, frac_hat, lat_hat, sigma_hat)
 
         type_d = denoised["type"]
         frac_d = denoised["frac"]
@@ -219,21 +244,7 @@ def edm_sampler(
 
         if i < num_steps - 1:
             sigma_next = torch.full((bsz,), float(t_next_val), device=device)
-            denoised_next = denoise_edm(
-                model=model,
-                type_noisy=type_next,
-                frac_noisy=frac_next,
-                lat_noisy=lat_next,
-                pad_mask=pad_mask,
-                sigma=sigma_next,
-                sigma_data_type=sigma_data_type,
-                sigma_data_coord=sigma_data_coord,
-                sigma_data_lat=sigma_data_lat,
-                sigma_min=sigma_min,
-                sigma_max=sigma_max,
-                autocast_dtype=autocast_dtype,
-                skip_type_scaling=skip_type_scaling,
-            )
+            denoised_next = _call_denoise(type_next, frac_next, lat_next, sigma_next)
             type_d2 = denoised_next["type"]
             frac_d2 = denoised_next["frac"]
             lat_d2 = denoised_next["lat"]

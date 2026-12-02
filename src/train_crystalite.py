@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
@@ -68,6 +69,7 @@ from src.crystalite.edm_utils import (
     compute_edm_loss,
 )
 from src.crystalite import CrystaliteModel, mod1
+from src.models.property_embedding import comp_from_A0, normalize_props
 from src.eval.sample_runtime import (
     SamplingContext,
     SamplingRequest,
@@ -126,24 +128,64 @@ def main() -> None:
 
     has_split = ensure_dataset_splits(args.data_root, args.dataset_name)
 
+    prop_list = list(args.prop_list) if args.prop_list else []
+    allow_missing_props = bool(getattr(args, "prop_allow_missing", False))
     ds = MP20Tokens(
         root=args.data_root,
         augment_translate=True,
         split="train" if has_split else "all",
         nmax=nmax,
+        prop_list=prop_list,
+        allow_missing_props=allow_missing_props,
     )
     val_ds = MP20Tokens(
         root=args.data_root,
         augment_translate=False,
         split="val" if has_split else "all",
         nmax=nmax,
+        prop_list=prop_list,
+        allow_missing_props=allow_missing_props,
     )
     ref_ds = MP20Tokens(
         root=args.data_root,
         augment_translate=False,
         split="train" if has_split else "all",
         nmax=nmax,
+        prop_list=prop_list,
+        allow_missing_props=allow_missing_props,
     )
+
+    # Property normalization statistics, fitted on the training split only
+    # (MatterGen's SetPropertyScalers equivalent).
+    prop_mean = torch.zeros(len(prop_list))
+    prop_std = torch.ones(len(prop_list))
+    if prop_list:
+        for j, key in enumerate(prop_list):
+            values = []
+            for item in ds.items:
+                value = item.get(key, None)
+                if value is None:
+                    continue
+                try:
+                    val = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(val):
+                    values.append(val)
+            if not values:
+                if allow_missing_props:
+                    print(
+                        f"[props] {key} has no finite values in the training split; "
+                        "treating as always-missing (null token)."
+                    )
+                    continue
+                raise ValueError(f"No finite values for property {key} in training split.")
+            arr = np.asarray(values, dtype=np.float64)
+            prop_mean[j] = float(arr.mean())
+            prop_std[j] = float(arr.std()) or 1.0
+    args.prop_list = prop_list
+    args.prop_mean = prop_mean.tolist()
+    args.prop_std = prop_std.tolist()
     train_element_dist = compute_dataset_element_distribution(ds)
     train_allowed_mask = compute_allowed_elements(ds)
 
@@ -198,7 +240,16 @@ def main() -> None:
         pin_memory=(device.type == "cuda"),
         drop_last=False,
     )
-    type_encoding = training_type_encoding(args.type_encoding, vz=VZ)
+    # Fine-tuning: inherit the parent checkpoint's atom encoding and weights.
+    init_ckpt = None
+    if args.init_from:
+        init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        if not isinstance(init_ckpt, dict) or "model_state_dict" not in init_ckpt:
+            raise ValueError(f"Not a Crystalite checkpoint: {args.init_from}")
+        print(f"[init_from] loading parent checkpoint {args.init_from}")
+    type_encoding = training_type_encoding(
+        args.type_encoding, vz=VZ, init_checkpoint=init_ckpt, explicit_name=False
+    )
 
     frozen_type_encoding_state = export_type_encoding(type_encoding)
     args.type_encoding = type_encoding.name
@@ -232,7 +283,25 @@ def main() -> None:
         dist_slope_init=args.dist_slope_init,
         use_noise_gate=args.use_noise_gate,
         gem_per_layer=args.gem_per_layer,
+        prop_dim=len(prop_list),
+        prop_freq_dim=args.prop_freq_dim,
+        comp_cond=bool(args.comp_cond),
+        use_prop_tokens=bool(args.prop_tokens),
+        prop_token_dropout=float(args.prop_token_dropout),
     ).to(device)
+
+    if init_ckpt is not None:
+        # MatterGen-style fine-tuning: copy overlapping keys, keep new modules
+        # (the property embedder) zero-initialized.
+        parent = {
+            k: v
+            for k, v in init_ckpt["model_state_dict"].items()
+            if k in model.state_dict() and model.state_dict()[k].shape == v.shape
+        }
+        missing = set(model.state_dict()) - set(parent)
+        model.load_state_dict(parent, strict=False)
+        print(f"[init_from] copied {len(parent)} tensors; {len(missing)} new tensors initialized fresh")
+
     num_params = sum(p.numel() for p in model.parameters())
     print(f"model parameters: {num_params}")
     optimizer = torch.optim.AdamW(
@@ -251,10 +320,23 @@ def main() -> None:
         progress = (step - warmup_steps) / max(1, max_steps - warmup_steps)
         return 0.5 * (1.0 + math.cos(math.pi * progress))
 
+    start_step = max(0, int(args.start_step))
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+    if start_step:
+        for _ in range(start_step):
+            scheduler.step()
     ema = None
     if args.ema_decay > 0.0:
         ema = EMA(model, decay=args.ema_decay)
+        if init_ckpt is not None and init_ckpt.get("ema_state_dict"):
+            parent_ema = init_ckpt["ema_state_dict"]
+            copied = 0
+            for name, target in ema.shadow.items():
+                src = parent_ema.get(name)
+                if src is not None and src.shape == target.shape:
+                    target.copy_(src.to(device=target.device, dtype=target.dtype))
+                    copied += 1
+            print(f"[init_from] copied {copied} EMA tensors")
     bf16_dtype = torch.bfloat16 if args.bf16 else None
 
     run = init_wandb(
@@ -299,6 +381,14 @@ def main() -> None:
             "type_encoding": type_encoding.name,
             "type_dim": type_encoding.type_dim,
             "type_encoding_state": frozen_type_encoding_state,
+            "prop_list": prop_list,
+            "prop_mean": prop_mean.tolist(),
+            "prop_std": prop_std.tolist(),
+            "prop_dropout_prob": float(args.prop_dropout_prob),
+            "prop_freq_dim": int(args.prop_freq_dim),
+            "comp_cond": bool(args.comp_cond),
+            "prop_tokens": bool(args.prop_tokens),
+            "prop_token_dropout": float(args.prop_token_dropout),
         }
         if ema is not None:
             ckpt["ema_state_dict"] = ema.state_dict()
@@ -430,6 +520,25 @@ def main() -> None:
                     log_payload[f"data_stats/{k}"] = float(v)
             log_metrics(log_payload, step=0, enabled=(not args.no_wandb))
 
+    cond_props_tensor = None
+    if prop_list and args.cond_props:
+        target = json.loads(args.cond_props)
+        missing = [k for k in prop_list if k not in target]
+        if missing:
+            raise ValueError(f"--cond_props missing keys: {missing}")
+        raw = torch.tensor([[float(target[k]) for k in prop_list]], dtype=torch.float32)
+        cond_props_tensor = normalize_props(raw, prop_mean, prop_std).to(device)
+
+    cond_comp_tensor = None
+    if args.comp_cond and args.cond_comp:
+        from pymatgen.core.periodic_table import Element
+
+        target = json.loads(args.cond_comp)
+        frac = torch.zeros(VZ, dtype=torch.float32)
+        for symbol, amount in target.items():
+            frac[Element(symbol).Z - 1] = float(amount)
+        cond_comp_tensor = (frac / frac.sum().clamp_min(1.0)).to(device)
+
     sampling_ctx = SamplingContext(
         args=args,
         model=model,
@@ -449,10 +558,17 @@ def main() -> None:
         sample_dir=sample_dir,
         ase_view=ase_view,
         wandb_enabled=(not args.no_wandb),
+        cond_props_tensor=cond_props_tensor,
+        guidance_scale=float(args.guidance_scale),
+        cond_comp_tensor=cond_comp_tensor,
     )
 
     model.train()
-    progress = tqdm(range(1, args.max_steps + 1), desc="train", dynamic_ncols=True)
+    if start_step:
+        print(f"[resume] starting at step {start_step + 1} / {args.max_steps}")
+    progress = tqdm(
+        range(start_step + 1, args.max_steps + 1), desc="train", dynamic_ncols=True
+    )
     for step in progress:
         batch = next(data_iter)
         batch = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
@@ -489,6 +605,25 @@ def main() -> None:
         )
         lat_noisy = lat_clean + sigma[:, None] * g_lat
 
+        props = None
+        unconditional = None
+        comp = None
+        if prop_list:
+            raw_props = batch["props"].to(device=device, dtype=torch.float32)
+            props = normalize_props(raw_props, prop_mean, prop_std)
+            if args.prop_tokens:
+                # v2 token path: mark missing entries with the -999 sentinel
+                # (NaN from the dataset, or a property with no column at all)
+                # so the token embedder swaps in the learned null token.
+                present = torch.isfinite(raw_props) & (raw_props != -999.0)
+                props = torch.where(present, props, torch.full_like(props, -999.0))
+            unconditional = (
+                torch.rand((raw_props.shape[0], 1), device=device)
+                < args.prop_dropout_prob
+            )
+        if args.comp_cond:
+            comp = comp_from_A0(batch["A0"].to(device), pad_mask, VZ)
+
         denoised = denoise_edm(
             model=model,
             type_noisy=type_noisy,
@@ -503,6 +638,9 @@ def main() -> None:
             sigma_max=args.sigma_max,
             autocast_dtype=bf16_dtype,
             skip_type_scaling=args.csp,
+            props=props,
+            unconditional=unconditional,
+            comp=comp,
         )
 
         losses = compute_edm_loss(
@@ -615,6 +753,23 @@ def main() -> None:
                         lat_clean_v
                     )
 
+                    props_v = None
+                    if prop_list:
+                        raw_props_v = v_batch["props"].to(
+                            device=device, dtype=torch.float32
+                        )
+                        props_v = normalize_props(raw_props_v, prop_mean, prop_std)
+                        if args.prop_tokens:
+                            present_v = torch.isfinite(raw_props_v) & (raw_props_v != -999.0)
+                            props_v = torch.where(
+                                present_v, props_v, torch.full_like(props_v, -999.0)
+                            )
+                    comp_v = None
+                    if args.comp_cond:
+                        comp_v = comp_from_A0(
+                            v_batch["A0"].to(device), pad_v, VZ
+                        )
+
                     denoised_v = denoise_edm(
                         model=model,
                         type_noisy=type_noisy_v,
@@ -629,6 +784,9 @@ def main() -> None:
                         sigma_max=args.sigma_max,
                         autocast_dtype=bf16_dtype,
                         skip_type_scaling=args.csp,
+                        props=props_v,
+                        unconditional=None,
+                        comp=comp_v,
                     )
                     v_losses = compute_edm_loss(
                         denoised=denoised_v,

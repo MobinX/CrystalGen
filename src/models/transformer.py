@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from src.models.lattice_repr import lattice_latent_to_gram, lattice_latent_to_y1
+from src.models.rope import apply_rope
 
 
 def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -66,6 +67,7 @@ class AdaLNBlock(nn.Module):
         t_emb: torch.Tensor,
         pad_mask: torch.Tensor | None = None,
         attn_head_bias: torch.Tensor | None = None,
+        pos_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if t_emb.dim() != 2 or t_emb.shape[1] != x.shape[-1]:
             raise RuntimeError(
@@ -75,7 +77,6 @@ class AdaLNBlock(nn.Module):
             self.adaLN_mod(t_emb).chunk(6, dim=1)
         )
         h = _modulate(self.norm1(x), shift_msa, scale_msa)
-        attn_mask = None
         if attn_head_bias is not None:
             if attn_head_bias.dim() != 4:
                 raise RuntimeError(
@@ -90,22 +91,68 @@ class AdaLNBlock(nn.Module):
                     "attn_head_bias sequence dims must match token length "
                     f"{x.shape[1]}, got {tuple(attn_head_bias.shape[2:])}"
                 )
-            head_bias = attn_head_bias.reshape(
-                -1, attn_head_bias.shape[2], attn_head_bias.shape[3]
-            ).to(dtype=h.dtype)
-            attn_mask = head_bias if attn_mask is None else (attn_mask + head_bias)
-        attn_out, _ = self.attn(
-            h,
-            h,
-            h,
-            key_padding_mask=pad_mask,
-            need_weights=False,
-            attn_mask=attn_mask,
-        )
+        attn_out = self._attention(h, pad_mask=pad_mask, attn_head_bias=attn_head_bias, pos_ids=pos_ids)
         x = x + gate_msa[:, None, :] * attn_out
         h = _modulate(self.norm2(x), shift_mlp, scale_mlp)
         x = x + gate_mlp[:, None, :] * self.mlp(h)
         return x
+
+    def _attention(
+        self,
+        h: torch.Tensor,
+        pad_mask: torch.Tensor | None = None,
+        attn_head_bias: torch.Tensor | None = None,
+        pos_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Self-attention over h.
+
+        With ``pos_ids`` (v2 joint-attention path) this applies 1D RoPE to
+        Q/K and uses F.scaled_dot_product_attention with an additive mask,
+        reusing the nn.MultiheadAttention in/out projection parameters so
+        state-dict keys are unchanged. Without ``pos_ids`` it falls back to
+        the legacy nn.MultiheadAttention path.
+        """
+        attn = self.attn
+        head_bias = None
+        if attn_head_bias is not None:
+            head_bias = attn_head_bias.reshape(
+                -1, attn_head_bias.shape[2], attn_head_bias.shape[3]
+            ).to(dtype=h.dtype)
+        if pos_ids is None:
+            attn_out, _ = attn(
+                h,
+                h,
+                h,
+                key_padding_mask=pad_mask,
+                need_weights=False,
+                attn_mask=head_bias,
+            )
+            return attn_out
+
+        bsz, seq, d_model = h.shape
+        head_dim = d_model // self.n_heads
+        qkv = F.linear(h, attn.in_proj_weight, attn.in_proj_bias)
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.view(bsz, seq, self.n_heads, head_dim).transpose(1, 2)
+        k = k.view(bsz, seq, self.n_heads, head_dim).transpose(1, 2)
+        v = v.view(bsz, seq, self.n_heads, head_dim).transpose(1, 2)
+        q, k = apply_rope(q, k, pos_ids)
+
+        additive = None
+        if head_bias is not None:
+            additive = head_bias.view(bsz, self.n_heads, seq, seq)
+        if pad_mask is not None:
+            neg = torch.finfo(h.dtype).min
+            pad_additive = torch.zeros(
+                (bsz, 1, 1, seq), device=h.device, dtype=h.dtype
+            ).masked_fill(pad_mask[:, None, None, :], neg)
+            additive = pad_additive if additive is None else (additive + pad_additive)
+        dropout_p = attn.dropout if self.training else 0.0
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=additive, dropout_p=dropout_p
+        )
+        out = out.transpose(1, 2).reshape(bsz, seq, d_model)
+        return F.linear(out, attn.out_proj.weight, attn.out_proj.bias)
 
 
 class GeometryEnhancementModule(nn.Module):
@@ -300,17 +347,21 @@ class GeometryEnhancementModule(nn.Module):
         b, h, n, _ = bias_atoms.shape
         if seq_len == n:
             return bias_atoms
-        if seq_len == n + 1:
-            bias_full = torch.zeros(
-                (b, h, seq_len, seq_len),
-                device=bias_atoms.device,
-                dtype=bias_atoms.dtype,
+        # Sequence layout is [extra tokens..., atoms(n), lattice(1)]: the atom
+        # block starts at `offset` extra leading tokens (property tokens in the
+        # v2 joint sequence, 0 in the v1 layout).
+        offset = seq_len - n - 1
+        if offset < 0:
+            raise RuntimeError(
+                f"seq_len={seq_len} incompatible with coords length {n}; expected seq_len >= n+1 (atoms plus trailing lattice token)."
             )
-            bias_full[:, :, :n, :n] = bias_atoms
-            return bias_full
-        raise RuntimeError(
-            f"seq_len={seq_len} incompatible with coords length {n}; expected {n} or {n+1}."
+        bias_full = torch.zeros(
+            (b, h, seq_len, seq_len),
+            device=bias_atoms.device,
+            dtype=bias_atoms.dtype,
         )
+        bias_full[:, :, offset : offset + n, offset : offset + n] = bias_atoms
+        return bias_full
 
     def _compute_distance_bias_atoms(self, min_dist_norm: torch.Tensor) -> torch.Tensor:
         if not self.use_distance_bias:
@@ -556,6 +607,7 @@ class TransformerTrunk(nn.Module):
         coords: torch.Tensor | None = None,
         lattice: torch.Tensor | None = None,
         t_sigma: torch.Tensor | None = None,
+        pos_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if pad_mask is not None and pad_mask.dtype != torch.bool:
             pad_mask = pad_mask.bool()
@@ -563,6 +615,23 @@ class TransformerTrunk(nn.Module):
             raise RuntimeError(
                 f"pad_mask shape {tuple(pad_mask.shape)} does not match x {tuple(x.shape)}"
             )
+
+        # Geometry bias is computed for atom tokens only. When the sequence
+        # carries leading non-atom tokens (v2 property tokens), slice the atom
+        # region out of pad_mask: layout is [extra..., atoms, lattice(1)].
+        atom_pad_mask = pad_mask
+        if (
+            self.use_geom_bias
+            and pad_mask is not None
+            and coords is not None
+            and x.shape[1] != coords.shape[1]
+        ):
+            offset = x.shape[1] - coords.shape[1] - 1
+            if offset < 0:
+                raise RuntimeError(
+                    f"sequence length {x.shape[1]} smaller than atom count {coords.shape[1]}"
+                )
+            atom_pad_mask = pad_mask[:, offset : offset + coords.shape[1]]
 
         attn_head_bias = None
         geom_features = None
@@ -592,7 +661,7 @@ class TransformerTrunk(nn.Module):
                 attn_head_bias = self.gem(
                     coords=coords,
                     lattice=lattice,
-                    pad_mask=pad_mask,
+                    pad_mask=atom_pad_mask,
                     seq_len=x.shape[1],
                     t_sigma=t_sigma,
                     out_dtype=x.dtype,
@@ -604,7 +673,7 @@ class TransformerTrunk(nn.Module):
                 attn_head_bias = self.gems[layer_idx].forward_from_features(
                     geom_features=geom_features,
                     coords_len=coords.shape[1],
-                    pad_mask=pad_mask,
+                    pad_mask=atom_pad_mask,
                     seq_len=x.shape[1],
                     t_sigma=t_sigma,
                     out_dtype=x.dtype,
@@ -614,6 +683,7 @@ class TransformerTrunk(nn.Module):
                 t_emb,
                 pad_mask=pad_mask,
                 attn_head_bias=attn_head_bias,
+                pos_ids=pos_ids,
             )
         x = self.norm_out(x)
         if pad_mask is not None:

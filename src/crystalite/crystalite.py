@@ -6,6 +6,8 @@ from torch import nn
 from src.models.embeddings import FourierCoordEmbedder, LatticeEmbedder, TimeEmbedder
 from src.models.transformer import TransformerTrunk
 from src.models.heads import CrystalHeads
+from src.models.property_embedding import ElementSetEmbedder, PropertyEmbedder
+from src.models.property_tokens import PropertyTokenEmbedder
 
 
 def mod1(x: torch.Tensor) -> torch.Tensor:
@@ -53,6 +55,11 @@ class CrystaliteModel(nn.Module):
         use_noise_gate: bool = True,
         gem_per_layer: bool = False,
         coord_head_mode: str = "direct",
+        prop_dim: int = 0,
+        prop_freq_dim: int = 64,
+        comp_cond: bool = False,
+        use_prop_tokens: bool = False,
+        prop_token_dropout: float = 0.15,
     ) -> None:
         super().__init__()
         self.type_dim = (vz + 1) if type_dim is None else int(type_dim)
@@ -76,6 +83,29 @@ class CrystaliteModel(nn.Module):
         )
         self.segment_embed = nn.Embedding(2, d_model)
         self.time = TimeEmbedder(d_model=d_model)
+        self.prop_dim = int(prop_dim)
+        # v2: property TOKENS joined into the transformer sequence
+        # (FLUX.2-style joint attention) plus a SUM property vector for the
+        # AdaLN path (hybrid conditioning). The vector comes from the same
+        # per-property embeddings, so prop_embed is unused in this mode.
+        self.use_prop_tokens = bool(use_prop_tokens) and self.prop_dim > 0
+        self.prop_token_embed = (
+            PropertyTokenEmbedder(
+                prop_dim=self.prop_dim,
+                d_model=d_model,
+                dropout_prob=prop_token_dropout,
+            )
+            if self.use_prop_tokens
+            else None
+        )
+        self.prop_embed = (
+            PropertyEmbedder(prop_dim=self.prop_dim, d_model=d_model, freq_dim=prop_freq_dim)
+            if (self.prop_dim > 0 and not self.use_prop_tokens)
+            else None
+        )
+        self.comp_embed = (
+            ElementSetEmbedder(num_elements=vz, d_model=d_model) if comp_cond else None
+        )
         self.trunk = TransformerTrunk(
             d_model=d_model,
             n_heads=n_heads,
@@ -110,6 +140,10 @@ class CrystaliteModel(nn.Module):
         pad_mask: torch.Tensor,
         t_sigma: torch.Tensor,
         lattice_bias_feats: torch.Tensor | None = None,
+        props: torch.Tensor | None = None,
+        unconditional: torch.Tensor | None = None,
+        comp: torch.Tensor | None = None,
+        prop_fourier: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """
         Args:
@@ -120,12 +154,20 @@ class CrystaliteModel(nn.Module):
             t_sigma: (B,) scalar noise embedding; shared for t_g/t_a.
             lattice_bias_feats: optional (B, 6) lattice features used only for
                 geometry-aware attention bias. If None, lattice_feats is used.
+            prop_fourier: optional (B, P, 2*num_freqs) precomputed property
+                Fourier features (Phase 1 cache) routed through the same
+                token embedder MLPs.
         """
         frac_mod = mod1(frac_coords)
         h_type = self.type_proj(type_feats) + self.coord_embed(frac_mod) + self.segment_embed.weight[0]
         h_lat = self.lattice_embed(lattice_feats) + self.segment_embed.weight[1]
         h_lat = h_lat[:, None, :]
 
+        prop_tokens = None
+        if self.use_prop_tokens and props is not None:
+            prop_tokens, prop_vector = self.prop_token_embed(
+                props, unconditional, fourier=prop_fourier
+            )
         x = torch.cat([h_type, h_lat], dim=1)
         pad_seq = torch.cat(
             [
@@ -134,12 +176,50 @@ class CrystaliteModel(nn.Module):
             ],
             dim=1,
         )
+        if prop_tokens is not None:
+            # Joint sequence: property tokens FIRST (fixed order), then atom
+            # tokens, then the lattice token. Property tokens are never
+            # padded.
+            n_prop = prop_tokens.shape[1]
+            x = torch.cat([prop_tokens.to(x.dtype), x], dim=1)
+            pad_seq = torch.cat(
+                [
+                    torch.zeros(
+                        (pad_seq.shape[0], n_prop), device=pad_seq.device, dtype=torch.bool
+                    ),
+                    pad_seq,
+                ],
+                dim=1,
+            )
         t_emb = self.time(t_sigma, t_sigma)
+        if prop_tokens is not None:
+            # Hybrid conditioning: global property vector into AdaLN (timestep
+            # channel), per-property tokens into joint attention.
+            t_emb = t_emb + prop_vector.to(dtype=t_emb.dtype)
+        elif self.prop_embed is not None and props is not None:
+            # MatterGen-style FiLM: the property vector modulates every AdaLN
+            # block through the same per-sample conditioning vector as time.
+            t_emb = t_emb + self.prop_embed(props, unconditional)
+        if self.comp_embed is not None and comp is not None:
+            # Composition (element-set) conditioning shares the CFG null-token
+            # mechanism: `unconditional` masks both channels together.
+            t_emb = t_emb + self.comp_embed(comp, unconditional)
         # In the EDM codepath, t_sigma is the noise embedding c_noise = 0.25 * log(sigma).
         # GEM's noise gate expects sigma (positive, on the same scale as the Karras schedule),
         # so convert back here while keeping the time embedding on c_noise.
         sigma_for_gem = torch.exp(4.0 * t_sigma.to(dtype=torch.float32))
         lattice_for_bias = lattice_feats if lattice_bias_feats is None else lattice_bias_feats
+        pos_ids = None
+        if prop_tokens is not None:
+            # 1D RoPE positions over the joint sequence: property tokens at
+            # 0..P-1, atom tokens after them, lattice token last. GEM supplies
+            # crystal geometry as an attention bias, so a flat 1D order is
+            # sufficient.
+            pos_ids = (
+                torch.arange(x.shape[1], device=x.device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(x.shape[0], -1)
+            )
         h = self.trunk(
             x,
             t_emb,
@@ -147,7 +227,12 @@ class CrystaliteModel(nn.Module):
             coords=frac_mod,
             lattice=lattice_for_bias,
             t_sigma=sigma_for_gem,
+            pos_ids=pos_ids,
         )
+        if prop_tokens is not None:
+            # Final layer rule (FLUX.2 LastLayer): discard the property
+            # tokens; only crystal tokens reach the output heads.
+            h = h[:, n_prop:, :]
         return self.heads(h, frac_coords=frac_mod, pad_mask=pad_mask.bool())
 
 

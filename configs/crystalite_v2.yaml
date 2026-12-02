@@ -1,0 +1,83 @@
+# Crystalite v2 - property TOKEN conditioning (FLUX.2-style joint attention)
+# + hybrid AdaLN (SUM property vector). Phase 2 Kaggle configuration.
+#
+# Property order is FIXED across embedding, caching, training and sampling:
+#   0 band_gap  1 e_hull  2 bulk_modulus  3 shear_modulus  4 mag_density
+
+property_order: [band_gap, e_hull, bulk_modulus, shear_modulus, mag_density]
+
+# Alex-MP-20 CSV column for each property (null = no column exists; shear
+# modulus is absent from alex_mp_20 and stays 100% missing = null tokens).
+column_map:
+  band_gap: dft_band_gap          # PBE band gap, used as-is (no TB-mBJ mixing)
+  e_hull: energy_above_hull
+  bulk_modulus: ml_bulk_modulus   # 100%-coverage ML values (dft_bulk is 0.7%)
+  shear_modulus: null             # MP shear not present in alex_mp_20 - never invented
+  mag_density: dft_mag_density
+
+# Normalization applied BEFORE the 8-freq Fourier embedding.
+# log_scale=true properties are log10-transformed, then z-scored.
+# Anchor values below are placeholders consistent with the train split;
+# notebooks/phase1_preprocess.ipynb RECOMPUTES them streaming and overwrites
+# stats_path with the exact train-split statistics (never hardcode blindly).
+normalization:
+  band_gap:     {mean: 1.2, std: 1.5, log_scale: false}
+  e_hull:       {mean: 0.05, std: 0.10, log_scale: false}
+  bulk_modulus: {mean: 4.6, std: 0.8, log_scale: true}
+  shear_modulus: {mean: 3.9, std: 0.8, log_scale: true}
+  mag_density:  {mean: 0.5, std: 1.0, log_scale: false}
+stats_path: configs/crystalite_v2_stats.json   # written by Phase 1 notebook
+
+# Missing-value handling
+missing_sentinel: -999.0        # -999 sentinel, never NaN, never 0
+prop_token_dropout: 0.15        # random per-property null during training
+prop_dropout_prob: 0.2          # per-sample CFG (all-null) probability
+
+# Property embedder (Phase 1 architecture; not modified in Phase 2)
+cache_mode: fourier             # cache [5,16] Fourier, keep MLP trainable
+fourier_freqs: [1, 2, 4, 8, 16, 32, 64, 128]
+prop_freq_dim: 16               # 8 freqs -> sin+cos -> 16 dims
+hidden: 512                     # d_model, Crystalite default
+
+# Model (Crystalite defaults; backbone init allowed from a Crystalite ckpt)
+model:
+  d_model: 512
+  n_heads: 8
+  n_layers: 18
+  use_prop_tokens: true
+  gem_per_layer: false
+
+# Kaggle T4 environment
+env:
+  hardware: 2x T4 (SM75, FP16 tensor cores)
+  precision: float16            # autocast dtype; NO bf16 on Turing
+  attention: sdpa               # NO FlashAttention-2
+  dataloader:
+    num_workers: 2
+    pin_memory: true
+
+# Phase 1 notebook (preprocess)
+phase1:
+  chunk_size: 10000
+  max_crystals_first_run: 1000  # prove pipeline, then wait for approval
+  dataset_name: joshrosie/crystalite-v2-embedded
+  output_dir: /kaggle/working/output/alex_mp_20_embedded
+
+# Phase 2 notebook (train) - FULL training, all params trainable
+phase2:
+  batch_size: 128               # fallback: 64 + gradient_accumulation 2 on OOM
+  gradient_accumulation: 1
+  lr: 0.0001                    # AdamW; Crystalite default lr
+  weight_decay: 0.0
+  max_steps: 100000
+  warmup_steps: 1000
+  log_every: 10
+  ckpt_every_secs: 600          # whichever trigger fires first
+  ckpt_every_steps: 1000
+  dataset_name: joshrosie/crystalite-v2-checkpoints
+  init_from_crystalite_ckpt: null  # optional backbone init path, weights only
+
+# Kaggle dataset handles used by both notebooks
+kaggle_datasets:
+  embedded_chunks: joshrosie/crystalite-v2-embedded
+  checkpoints: joshrosie/crystalite-v2-checkpoints

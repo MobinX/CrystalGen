@@ -27,6 +27,7 @@ from src.models.type_encoding_state import resolve_type_encoding, type_encoding_
 from src.crystalite import CrystaliteModel, mod1
 from src.crystalite.sampler import clamp_lattice_latent as _clamp_lattice_latent, edm_sampler
 from src.models.lattice_repr import lattice_latent_to_y1
+from src.models.property_embedding import normalize_props
 from src.utils.dataset import compute_allowed_elements, ensure_dataset_splits
 from src.utils.sample_stats import pmg_to_ase
 
@@ -131,6 +132,13 @@ def _build_model_from_ckpt(
         dist_slope_init=float(model_args.get("dist_slope_init", -1.0)),
         use_noise_gate=bool(model_args.get("use_noise_gate", True)),
         gem_per_layer=bool(model_args.get("gem_per_layer", False)),
+        prop_dim=len(ckpt.get("prop_list", [])),
+        prop_freq_dim=int(
+            ckpt.get("prop_freq_dim", model_args.get("prop_freq_dim", 64))
+        ),
+        comp_cond=bool(ckpt.get("comp_cond", False)),
+        use_prop_tokens=bool(ckpt.get("prop_tokens", False)),
+        prop_token_dropout=float(ckpt.get("prop_token_dropout", 0.15)),
     ).to(device)
 
     model_state = ckpt.get("model_state_dict", None)
@@ -324,6 +332,25 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="Maximum number of CIFs to write. 0 means write all exported structures.",
     )
+    parser.add_argument(
+        "--cond_props",
+        type=str,
+        default=None,
+        help='JSON dict of target properties, e.g. \'{"dft_band_gap": 2.0}\'.',
+    )
+    parser.add_argument(
+        "--cond_comp",
+        type=str,
+        default=None,
+        help='JSON dict of element symbol -> amount, e.g. \'{"Na": 2, "Cl": 2}\'. '
+        "Requires a comp_cond checkpoint.",
+    )
+    parser.add_argument(
+        "--guidance_scale",
+        type=float,
+        default=None,
+        help="CFG scale. Default: checkpoint value, else 1.0.",
+    )
     return parser.parse_args()
 
 
@@ -435,6 +462,37 @@ def main() -> None:
     generator.manual_seed(sample_seed)
     autocast_dtype = torch.bfloat16 if args.bf16 else None
 
+    prop_list = list(ckpt.get("prop_list", []))
+    guidance_scale = float(
+        _cfg_value(args.guidance_scale, model_args, "guidance_scale", 1.0)
+    )
+    cond_props = None
+    if args.cond_props:
+        if not prop_list:
+            raise ValueError("Checkpoint was not trained with property conditioning.")
+        target = json.loads(args.cond_props)
+        missing = [k for k in prop_list if k not in target]
+        if missing:
+            raise ValueError(f"--cond_props missing keys: {missing}")
+        raw = torch.tensor([[float(target[k]) for k in prop_list]], dtype=torch.float32)
+        mean = torch.tensor(ckpt.get("prop_mean", [0.0] * len(prop_list)))
+        std = torch.tensor(ckpt.get("prop_std", [1.0] * len(prop_list)))
+        cond_props = normalize_props(raw, mean, std).to(device)
+        print(f"[sample] conditioning on {target}, guidance_scale={guidance_scale}")
+
+    cond_comp = None
+    if args.cond_comp:
+        if not ckpt.get("comp_cond", False):
+            raise ValueError("Checkpoint was not trained with composition conditioning.")
+        from pymatgen.core.periodic_table import Element
+
+        target = json.loads(args.cond_comp)
+        frac = torch.zeros(VZ, dtype=torch.float32)
+        for symbol, amount in target.items():
+            frac[Element(symbol).Z - 1] = float(amount)
+        cond_comp = (frac / frac.sum().clamp_min(1.0)).to(device)
+        print(f"[sample] conditioning on composition {target}, guidance_scale={guidance_scale}")
+
     print(
         f"[sample] checkpoint={ckpt_path} step={int(ckpt.get('step', -1))} "
         f"device={device} samples={num_samples} chunk_size={chunk_size} "
@@ -484,6 +542,17 @@ def main() -> None:
                 aa_rho_coords=aa_rho_coords,
                 aa_rho_lattice=aa_rho_lattice,
                 lattice_repr=lattice_repr,
+                props=(
+                    cond_props.expand(num_atoms.shape[0], -1)
+                    if cond_props is not None
+                    else None
+                ),
+                guidance_scale=guidance_scale,
+                comp=(
+                    cond_comp.expand(num_atoms.shape[0], -1)
+                    if cond_comp is not None
+                    else None
+                ),
             )
 
             pad_mask_cpu = pad_mask.to("cpu")

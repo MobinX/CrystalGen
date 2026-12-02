@@ -77,6 +77,86 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable deterministic training ops where supported (can be slower).",
     )
+    # Property conditioning (MatterGen-style)
+    parser.add_argument(
+        "--prop_list",
+        type=str,
+        nargs="+",
+        default=None,
+        help=(
+            "Property columns to condition on, e.g. dft_band_gap dft_mag_density "
+            "energy_above_hull. Requires the columns in the raw dataset CSV."
+        ),
+    )
+    parser.add_argument(
+        "--prop_dropout_prob",
+        type=float,
+        default=0.2,
+        help="Probability of replacing properties with the null embedding during training (CFG).",
+    )
+    parser.add_argument(
+        "--prop_freq_dim",
+        type=int,
+        default=64,
+        help="Fourier frequencies per property in the property embedder.",
+    )
+    parser.add_argument(
+        "--prop_tokens",
+        action="store_true",
+        help=(
+            "Crystalite v2: embed each property as its own token joined into "
+            "the transformer sequence (FLUX.2-style joint attention) plus a "
+            "SUM property vector for AdaLN (hybrid conditioning)."
+        ),
+    )
+    parser.add_argument(
+        "--prop_token_dropout",
+        type=float,
+        default=0.15,
+        help=(
+            "Probability of randomly replacing an individual PRESENT property "
+            "token with its null token during training (v2 token path), so "
+            "sampling can condition on any subset of properties."
+        ),
+    )
+    parser.add_argument(
+        "--prop_allow_missing",
+        action="store_true",
+        help=(
+            "Allow requested properties that have no column in the dataset "
+            "(e.g. shear modulus in alex_mp20): every sample gets a missing "
+            "value (NaN -> null token) instead of raising."
+        ),
+    )
+    parser.add_argument(
+        "--init_from",
+        type=str,
+        default=None,
+        help="Pretrained Crystalite checkpoint to initialize weights from (fine-tuning).",
+    )
+    parser.add_argument(
+        "--guidance_scale",
+        type=float,
+        default=1.0,
+        help="CFG scale at sampling: 0=unconditional, 1=conditional, >1=amplified.",
+    )
+    parser.add_argument(
+        "--cond_props",
+        type=str,
+        default=None,
+        help='JSON dict of target property values, e.g. \'{"dft_band_gap": 2.0}\'.',
+    )
+    parser.add_argument(
+        "--comp_cond",
+        action="store_true",
+        help="Also condition on the target composition (element-set fractions).",
+    )
+    parser.add_argument(
+        "--cond_comp",
+        type=str,
+        default=None,
+        help='JSON dict of element symbol -> amount, e.g. \'{"Na": 2, "Cl": 2}\'.',
+    )
     # Model
     parser.add_argument("--d_model", type=int, default=512)
     parser.add_argument("--n_heads", type=int, default=8)
@@ -246,6 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight_decay", type=float, default=0.0)
     parser.add_argument("--lr_warmup_steps", type=int, default=1000)
     parser.add_argument("--max_steps", type=int, default=10000)
+    parser.add_argument(
+        "--start_step",
+        type=int,
+        default=0,
+        help="First step to train when resuming from a checkpoint (keeps the LR schedule and step counter aligned).",
+    )
     # Logging / eval
     parser.add_argument("--log_every", type=int, default=50)
     parser.add_argument("--val_every", type=int, default=500)
